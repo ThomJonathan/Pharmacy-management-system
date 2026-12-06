@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../appPrefs.dart';
 import '../../appUser.dart';
@@ -59,6 +61,7 @@ class _SaleScreenState extends State<SaleScreen> {
   String? _category;
   List<SaleItem> _items = [];
   bool _itemsLoading = true;
+  String? _itemsError;
 
   final Map<String, _Line> _cart = {};
   String _saleType = 'retail'; // retail | wholesale
@@ -150,25 +153,49 @@ class _SaleScreenState extends State<SaleScreen> {
       setState(() {
         _items = [];
         _itemsLoading = false;
+        _itemsError = null;
       });
       return;
     }
-    if (!silent) setState(() => _itemsLoading = true);
+    if (!silent) {
+      setState(() {
+        _itemsLoading = true;
+        _itemsError = null;
+      });
+    }
     try {
-      final res = await _repo.searchItems(
-        branchId: bid,
-        query: _search,
-        category: _category,
-      );
+      final res = await _repo
+          .searchItems(branchId: bid, query: _search, category: _category)
+          .timeout(const Duration(seconds: 20));
       if (!mounted) return;
       setState(() {
         _items = res;
         _itemsLoading = false;
+        _itemsError = null;
       });
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
-      setState(() => _itemsLoading = false);
+      debugPrint('Sale items failed to load: $e');
+      setState(() {
+        _itemsLoading = false;
+        _itemsError = _itemsErrorText(e);
+      });
     }
+  }
+
+  /// The sale list used to fail silently: any RLS/schema/network error just
+  /// left an empty list and the UI said "No items". Show the real reason so
+  /// it can be fixed instead of looking like an empty catalogue.
+  String _itemsErrorText(Object e) {
+    if (e is TimeoutException) {
+      return 'Loading items took too long. Check your connection and try again.';
+    }
+    if (e is SaleException) return e.message;
+    if (e is PostgrestException) {
+      final msg = e.message.trim();
+      return msg.isEmpty ? 'Could not load items.' : msg;
+    }
+    return e.toString();
   }
 
   Future<void> _loadHistory({bool silent = false}) async {
@@ -940,50 +967,46 @@ class _SaleScreenState extends State<SaleScreen> {
 
   Widget _desktop() {
     final selling = _branchId != null;
-    return IntrinsicHeight(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            flex: 3,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _searchRow(autofocus: true),
-                const SizedBox(height: 10),
-                _categoryChips(),
-                const SizedBox(height: 10),
-                _resultsList(),
-              ],
-            ),
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          flex: 3,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _searchRow(autofocus: true),
+              const SizedBox(height: 10),
+              _categoryChips(),
+              const SizedBox(height: 10),
+              _resultsList(),
+            ],
           ),
-          const SizedBox(width: 16),
-          Expanded(
-            flex: 2,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(
-                  child: SingleChildScrollView(child: _checkoutCard(selling)),
-                ),
-                const SizedBox(height: 10),
-                _completeButton(selling),
-                if (_formError != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    _formError!,
-                    style: empSans(
-                      12.5,
-                      weight: FontWeight.w600,
-                      color: empDanger,
-                    ),
+        ),
+        const SizedBox(width: 16),
+        Expanded(
+          flex: 2,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _checkoutCard(selling),
+              const SizedBox(height: 10),
+              _completeButton(selling),
+              if (_formError != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _formError!,
+                  style: empSans(
+                    12.5,
+                    weight: FontWeight.w600,
+                    color: empDanger,
                   ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -1076,6 +1099,25 @@ class _SaleScreenState extends State<SaleScreen> {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 40),
         child: Center(child: CircularProgressIndicator(color: empPrimary)),
+      );
+    }
+    if (_itemsError != null) {
+      return EmpEmpty(
+        icon: Icons.cloud_off_outlined,
+        title: 'Could not load items',
+        message: _itemsError!,
+        action: OutlinedButton.icon(
+          onPressed: () => _searchItems(),
+          icon: const Icon(Icons.refresh, size: 17),
+          label: const Text('Try again'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: empPrimary,
+            side: const BorderSide(color: empBorder),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(4),
+            ),
+          ),
+        ),
       );
     }
     if (_items.isEmpty) {

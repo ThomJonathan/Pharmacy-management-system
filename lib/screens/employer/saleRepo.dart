@@ -100,20 +100,18 @@ class SaleRepository {
 
   /// Items with their sellable quantity at [branchId]. Expired batches and
   /// empty stock count as zero (greyed out, cannot be added).
+  ///
+  /// The rich select (quantity_step + item_units) and v_sellable_stock are
+  /// optional infrastructure: if a database is behind the migrations, the
+  /// sale screen used to fail its whole query and show an empty catalogue.
+  /// We therefore retry with the base columns and, if the view is missing,
+  /// derive availability from inventory directly.
   Future<List<SaleItem>> searchItems({required String branchId, String query = '', String? category}) async {
-    dynamic q = _client.from('items').select('id, name, category, unit, quantity_step, item_units(unit_name, factor)').eq('is_active', true);
-    if (query.trim().isNotEmpty) q = q.ilike('name', '%${query.trim()}%');
-    if (category != null) q = q.eq('category', category);
-    final items = await q.order('name').limit(60) as List;
+    final items = await _fetchItemRows(query: query, category: category);
     if (items.isEmpty) return [];
 
     final ids = items.map((r) => r['id'] as String).toList();
-    final stock = await _client
-        .from('v_sellable_stock')
-        .select('item_id, sellable_quantity, retail_price, wholesale_price')
-        .eq('branch_id', branchId)
-        .inFilter('item_id', ids)
-        .limit(2000) as List;
+    final stock = await _fetchStockRows(branchId, ids);
     final byItem = <String, Map>{};
     for (final r in stock) {
       byItem[r['item_id'] as String] = r as Map;
@@ -144,6 +142,110 @@ class SaleRepository {
       return a.name.compareTo(b.name);
     });
     return out;
+  }
+
+  Future<List> _fetchItemRows({required String query, String? category}) async {
+    dynamic build({required bool rich}) {
+      dynamic q = _client
+          .from('items')
+          .select(
+            rich
+                ? 'id, name, category, unit, quantity_step, item_units(unit_name, factor)'
+                : 'id, name, category, unit',
+          )
+          .eq('is_active', true);
+      final clean = query.trim();
+      if (clean.isNotEmpty) q = q.ilike('name', '%$clean%');
+      if (category != null) q = q.eq('category', category);
+      return q.order('name').limit(60);
+    }
+
+    try {
+      return await build(rich: true) as List;
+    } on PostgrestException catch (e) {
+      if (!_isOptionalSchemaError(e)) rethrow;
+      return await build(rich: false) as List;
+    }
+  }
+
+  Future<List> _fetchStockRows(String branchId, List<String> ids) async {
+    try {
+      return await _client
+          .from('v_sellable_stock')
+          .select('item_id, sellable_quantity, retail_price, wholesale_price')
+          .eq('branch_id', branchId)
+          .inFilter('item_id', ids)
+          .limit(2000) as List;
+    } on PostgrestException catch (e) {
+      if (!_isOptionalSchemaError(e)) rethrow;
+      return _stockFromInventory(branchId, ids);
+    }
+  }
+
+  /// Fallback used only when v_sellable_stock is not deployed yet. Mirrors its
+  /// rules: ignore expired batches, sum available quantity per item, and show
+  /// the lowest current selling price.
+  Future<List<Map<String, dynamic>>> _stockFromInventory(
+    String branchId,
+    List<String> ids,
+  ) async {
+    final now = DateTime.now();
+    final today =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final rows = await _client
+        .from('inventory')
+        .select('item_id, quantity_available, retail_price, wholesale_price, expiry_date')
+        .eq('branch_id', branchId)
+        .inFilter('item_id', ids)
+        .gt('quantity_available', 0)
+        .limit(5000) as List;
+
+    final out = <String, Map<String, dynamic>>{};
+    for (final r in rows) {
+      final expiry = r['expiry_date'] as String?;
+      if (expiry != null && expiry.compareTo(today) < 0) continue;
+      final id = r['item_id'] as String;
+      final qty = ((r['quantity_available'] as num?) ?? 0).toDouble();
+      final retail = ((r['retail_price'] as num?) ?? 0).toDouble();
+      final wholesale = (r['wholesale_price'] as num?)?.toDouble();
+      final current = out[id];
+      if (current == null) {
+        out[id] = {
+          'item_id': id,
+          'sellable_quantity': qty,
+          'retail_price': retail,
+          'wholesale_price': wholesale,
+        };
+      } else {
+        current['sellable_quantity'] =
+            (current['sellable_quantity'] as double) + qty;
+        if (retail < (current['retail_price'] as double)) {
+          current['retail_price'] = retail;
+        }
+        final currentWholesale = current['wholesale_price'] as double?;
+        if (wholesale != null &&
+            (currentWholesale == null || wholesale < currentWholesale)) {
+          current['wholesale_price'] = wholesale;
+        }
+      }
+    }
+    return out.values.toList();
+  }
+
+  /// Postgres/PostgREST errors that mean "this database is missing the newer
+  /// optional column/view", not "the query is wrong":
+  ///   42703     undefined column (quantity_step, sale_items.unit, ...)
+  ///   PGRST200  no relationship between items and item_units
+  ///   PGRST204  column missing from PostgREST's schema cache
+  ///   PGRST205  table/view missing from PostgREST's schema cache
+  bool _isOptionalSchemaError(PostgrestException e) {
+    const codes = {'42703', 'PGRST200', 'PGRST204', 'PGRST205'};
+    if (codes.contains(e.code)) return true;
+    final m = e.message.toLowerCase();
+    return m.contains('quantity_step') ||
+        m.contains('item_units') ||
+        m.contains('v_sellable_stock') ||
+        m.contains('schema cache');
   }
 
   Future<List<SaleCustomer>> searchCustomers({required String branchId, String query = ''}) async {
