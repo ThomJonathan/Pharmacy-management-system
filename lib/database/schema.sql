@@ -234,6 +234,7 @@ CREATE TABLE sale_items (
                             item_id       UUID NOT NULL REFERENCES items(id),
                             inventory_id  UUID NOT NULL REFERENCES inventory(id), -- which batch was drawn (FEFO)
                             quantity      NUMERIC(12,2) NOT NULL CHECK (quantity > 0),
+                            unit          TEXT,                                  -- unit the cashier sold in, e.g. "bottle"
                             unit_price    NUMERIC(12,2) NOT NULL,   -- retail or wholesale price charged
                             unit_cost     NUMERIC(12,2) NOT NULL,   -- copied from inventory.buying_price at sale time
                             subtotal      NUMERIC(14,2) NOT NULL,
@@ -1539,7 +1540,7 @@ IF v_item_name IS NULL THEN RAISE EXCEPTION 'An item in this sale is missing or 
 
         -- Convert to the item's base unit (inventory is always counted in base).
         -- A missing/unknown unit means the quantity is already in base units.
-        v_remaining := to_base_qty(v_line.item_id, COALESCE(v_line.unit_name, ''), v_line.qty);
+        v_remaining := to_base_qty(v_line.item_id, v_line.unit_name, v_line.qty);
 
         -- first-expiry-first-out; skip expired batches; lock rows so nobody else can sell them
 FOR v_batch IN
@@ -1856,7 +1857,7 @@ BEGIN
 
         -- A bigger unit ("2 bottles") converts to base units ("200 ml").
         -- Prices are per base unit and must NOT be scaled.
-        v_qty := to_base_qty(v_item_id, COALESCE(NULLIF(trim(v_line->>'unit'), ''), ''), v_qty);
+        v_qty := to_base_qty(v_item_id, NULLIF(trim(v_line->>'unit'), ''), v_qty);
 
         INSERT INTO inventory (
             item_id, branch_id, batch_number, buying_price, retail_price,
@@ -2612,6 +2613,9 @@ NOTIFY pgrst, 'reload schema';
 ALTER TABLE items
     ADD COLUMN IF NOT EXISTS quantity_step NUMERIC(12,2) NOT NULL DEFAULT 1;
 
+ALTER TABLE sale_items
+    ADD COLUMN IF NOT EXISTS unit TEXT;
+
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'items_quantity_step_positive') THEN
@@ -2651,7 +2655,9 @@ DECLARE v_base text; v_factor numeric;
 BEGIN
 SELECT unit INTO v_base FROM items WHERE id = p_item_id;
 IF v_base IS NULL THEN RAISE EXCEPTION 'Item not found.'; END IF;
-  IF p_unit_name IS NULL OR lower(trim(p_unit_name)) = lower(trim(v_base)) THEN
+  -- NULL / blank unit means the quantity is already in the base unit.
+  IF p_unit_name IS NULL OR trim(p_unit_name) = ''
+     OR lower(trim(p_unit_name)) = lower(trim(v_base)) THEN
     RETURN p_qty;
 END IF;
 SELECT factor INTO v_factor FROM item_units
@@ -2751,7 +2757,7 @@ SELECT jsonb_build_object(
                'balance_due',     s.total_amount - s.amount_paid,
                'items', COALESCE((
                                      SELECT jsonb_agg(jsonb_build_object(
-                                                              'name', i.name, 'unit', i.unit,
+                                                              'name', i.name, 'unit', COALESCE(si.unit, i.unit),
                                                               'quantity', si.quantity,
                                                               'unit_price', si.unit_price, 'subtotal', si.subtotal)
                                                           ORDER BY i.name, si.id)
@@ -2910,7 +2916,7 @@ SELECT name INTO v_item_name FROM items WHERE id = v_line.item_id AND is_active;
 IF v_item_name IS NULL THEN RAISE EXCEPTION 'An item in this sale is missing or discontinued.'; END IF;
 
         -- Convert to the item's base unit (inventory is always counted in base).
-        v_remaining := to_base_qty(v_line.item_id, COALESCE(v_line.unit_name, ''), v_line.qty);
+        v_remaining := to_base_qty(v_line.item_id, v_line.unit_name, v_line.qty);
 
 FOR v_batch IN
 SELECT id, buying_price, retail_price, wholesale_price, quantity_available
@@ -3054,7 +3060,7 @@ END IF;
 
         -- A bigger unit ("2 bottles") converts to base units ("200 ml").
         -- Prices are per base unit and must NOT be scaled.
-        v_qty := to_base_qty(v_item_id, COALESCE(NULLIF(trim(v_line->>'unit'), ''), ''), v_qty);
+        v_qty := to_base_qty(v_item_id, NULLIF(trim(v_line->>'unit'), ''), v_qty);
 
 INSERT INTO inventory (item_id, branch_id, batch_number, buying_price, retail_price,
                        wholesale_price, quantity_received, quantity_available,
@@ -3079,3 +3085,29 @@ $$;
 
 NOTIFY pgrst, 'reload schema';
 
+
+CREATE OR REPLACE FUNCTION to_base_qty(p_item_id uuid, p_unit_name text, p_qty numeric)
+RETURNS numeric
+LANGUAGE plpgsql STABLE SET search_path = public AS $$
+DECLARE v_base text; v_factor numeric;
+BEGIN
+SELECT unit INTO v_base FROM items WHERE id = p_item_id;
+IF v_base IS NULL THEN RAISE EXCEPTION 'Item not found.'; END IF;
+
+  -- NULL / blank unit means the quantity is already in the base unit.
+  IF p_unit_name IS NULL OR trim(p_unit_name) = ''
+     OR lower(trim(p_unit_name)) = lower(trim(v_base)) THEN
+    RETURN p_qty;
+END IF;
+
+SELECT factor INTO v_factor FROM item_units
+WHERE item_id = p_item_id AND lower(trim(unit_name)) = lower(trim(p_unit_name));
+IF v_factor IS NULL THEN
+    RAISE EXCEPTION 'No unit "%" is set up for this item.', p_unit_name;
+END IF;
+RETURN p_qty * v_factor;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION to_base_qty(uuid, text, numeric) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION to_base_qty(uuid, text, numeric) TO authenticated;
