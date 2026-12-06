@@ -967,50 +967,46 @@ class _SaleScreenState extends State<SaleScreen> {
 
   Widget _desktop() {
     final selling = _branchId != null;
-    return IntrinsicHeight(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            flex: 3,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _searchRow(autofocus: true),
-                const SizedBox(height: 10),
-                _categoryChips(),
-                const SizedBox(height: 10),
-                _resultsList(),
-              ],
-            ),
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          flex: 3,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _searchRow(autofocus: true),
+              const SizedBox(height: 10),
+              _categoryChips(),
+              const SizedBox(height: 10),
+              _resultsList(),
+            ],
           ),
-          const SizedBox(width: 16),
-          Expanded(
-            flex: 2,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(
-                  child: SingleChildScrollView(child: _checkoutCard(selling)),
-                ),
-                const SizedBox(height: 10),
-                _completeButton(selling),
-                if (_formError != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    _formError!,
-                    style: empSans(
-                      12.5,
-                      weight: FontWeight.w600,
-                      color: empDanger,
-                    ),
+        ),
+        const SizedBox(width: 16),
+        Expanded(
+          flex: 2,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _checkoutCard(selling),
+              const SizedBox(height: 10),
+              _completeButton(selling),
+              if (_formError != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _formError!,
+                  style: empSans(
+                    12.5,
+                    weight: FontWeight.w600,
+                    color: empDanger,
                   ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
